@@ -10,3 +10,7 @@ frontend/.next/
 
 # ラズパイからのローカルコピー(APIキー・webhook含むためコミット禁止)
 _pi/
+
+# スクショ撮影ツールのローカル状態
+tools/screenshot/capture_state.ini
+

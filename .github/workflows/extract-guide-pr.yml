@@ -1,0 +1,87 @@
+# Placement: .github/workflows/extract-guide-pr.yml
+# Triggered automatically when tools/screenshot/upload_to_intake.ps1 pushes
+# screenshots to an ephemeral intake/** branch.
+# Requires repository secret: GEMINI_API_KEY
+
+name: Extract trainer guide from intake
+
+on:
+  push:
+    branches:
+      - 'intake/**'
+
+concurrency:
+  group: guide-intake-extraction
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  extract-and-pr:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout intake screenshots to runner temp
+        uses: actions/checkout@v4
+        with:
+          path: intake_src
+
+      - name: Checkout main branch
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          path: repo
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run Gemini extraction and merge into race_data.json
+        id: extract
+        working-directory: repo
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-2.5-flash' }}
+        run: |
+          python backend/tools/extract_from_intake.py \
+            --intake-dir "$GITHUB_WORKSPACE/intake_src/intake" \
+            --model "$GEMINI_MODEL" \
+            --summary-output "$RUNNER_TEMP/pr_summary.md" \
+            --github-output "$GITHUB_OUTPUT"
+          cat "$RUNNER_TEMP/pr_summary.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Setup Node.js for build verification
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: repo/frontend/package-lock.json
+
+      - name: Verify frontend static build
+        working-directory: repo/frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Create or update Draft PR
+        uses: peter-evans/create-pull-request@v7
+        with:
+          path: repo
+          token: ${{ github.token }}
+          branch: data/guide-extract-${{ steps.extract.outputs.event }}
+          base: main
+          draft: true
+          commit-message: "data: extract trainer guide for ${{ steps.extract.outputs.event }}"
+          title: "トレーナーガイド自動抽出: ${{ steps.extract.outputs.event }} (${{ steps.extract.outputs.race }})"
+          body-path: ${{ runner.temp }}/pr_summary.md
+
+      - name: Delete ephemeral intake branch (remove screenshots)
+        if: always()
+        working-directory: repo
+        run: |
+          BRANCH_NAME="${GITHUB_REF#refs/heads/}"
+          if [[ "$BRANCH_NAME" == intake/* ]]; then
+            git push origin --delete "$BRANCH_NAME" || true
+          fi
