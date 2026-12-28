@@ -96,6 +96,27 @@ body {
     0 1px 0 rgba(15, 23, 42, 0.1);
 }
 
+.material-button-danger {
+  border: 1px solid #b83232;
+  background: linear-gradient(180deg, #e85d5d 0%, #c42828 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.28),
+    0 2px 3px rgba(185, 28, 28, 0.28);
+  color: #ffffff;
+  text-shadow: 0 1px 1px rgba(0, 0, 0, 0.24);
+}
+
+.material-button-danger:hover {
+  background: linear-gradient(180deg, #ef6b6b 0%, #cf3030 100%);
+}
+
+.material-button-danger:active {
+  transform: translateY(1px);
+  box-shadow:
+    inset 0 1px 2px rgba(0, 0, 0, 0.22),
+    0 1px 2px rgba(185, 28, 28, 0.32);
+}
+
 .material-tab-active {
   border: 1px solid #b8a8e0;
   background: linear-gradient(180deg, #ffffff 0%, #ede9f7 100%);

@@ -89,7 +89,7 @@ function SkillGroup({
 
 export function SkillList({ strategyDetail, deckSkills, onSkillClick }: SkillListProps) {
   return (
-    <div className="grid min-h-[168px] grid-cols-1 gap-4 md:h-[216px] md:min-h-0 md:grid-cols-[minmax(360px,0.95fr)_minmax(0,1.45fr)]">
+    <div className="grid min-h-[156px] grid-cols-1 gap-3 md:h-[172px] md:min-h-0 md:grid-cols-[minmax(360px,0.95fr)_minmax(0,1.45fr)]">
       <div className="h-full min-h-0 overflow-hidden rounded-md bg-background/40 p-2">
         <SkillGroup
           title="超おすすめスキル"

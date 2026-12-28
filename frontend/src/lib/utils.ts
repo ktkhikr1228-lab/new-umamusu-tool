@@ -7,6 +7,15 @@ const FACTOR_SKILL_ALIASES = factorSkillAliases as Record<string, string>;
 const DOUBLE_CIRCLE = "\u25ce";
 const SINGLE_CIRCLE = "\u25cb";
 
+export type PreparedCardItem = {
+  card: SupportCard;
+  score: number;
+  skills: string[];
+  sortedSkills: string[];
+  superHitCount: number;
+  recommendedHitCount: number;
+};
+
 export function cn(...classes: Array<string | false | null | undefined>) {
   return classes.filter(Boolean).join(" ");
 }
@@ -52,18 +61,69 @@ export function getCardSkills(
 
 export function scoreCard(
   card: SupportCard,
-  missingSuperSkills: string[],
-  missingRecommendedSkills: string[],
+  missingSuperSkills: string[] | Set<string>,
+  missingRecommendedSkills: string[] | Set<string>,
   usageMode: UsageMode = "factor"
 ) {
-  const goldSkills = new Set([...(card.rare_skills || []), ...(card.gold_skills || [])]);
+  const superSet =
+    missingSuperSkills instanceof Set
+      ? missingSuperSkills
+      : new Set(missingSuperSkills);
+  const recommendedSet =
+    missingRecommendedSkills instanceof Set
+      ? missingRecommendedSkills
+      : new Set(missingRecommendedSkills);
+  const goldSkills = new Set([
+    ...(card.rare_skills || []),
+    ...(card.gold_skills || []),
+  ]);
 
   return getCardSkills(card, usageMode).reduce((score, skill) => {
     const goldBonus = usageMode === "training" && goldSkills.has(skill) ? 2 : 0;
-    if (missingSuperSkills.includes(skill)) return score + 3 + goldBonus;
-    if (missingRecommendedSkills.includes(skill)) return score + 1 + goldBonus;
+    if (superSet.has(skill)) return score + 3 + goldBonus;
+    if (recommendedSet.has(skill)) return score + 1 + goldBonus;
     return score;
   }, 0);
+}
+
+export function prepareCardItem(
+  card: SupportCard,
+  missingSuperSet: Set<string>,
+  missingRecommendedSet: Set<string>,
+  usageMode: UsageMode
+): PreparedCardItem {
+  const skills = getCardSkills(card, usageMode);
+  const goldSkills =
+    usageMode === "training"
+      ? new Set([...(card.rare_skills || []), ...(card.gold_skills || [])])
+      : null;
+
+  let score = 0;
+  const superHits: string[] = [];
+  const recHits: string[] = [];
+  const others: string[] = [];
+
+  for (const skill of skills) {
+    const goldBonus = goldSkills?.has(skill) ? 2 : 0;
+    if (missingSuperSet.has(skill)) {
+      score += 3 + goldBonus;
+      superHits.push(skill);
+    } else if (missingRecommendedSet.has(skill)) {
+      score += 1 + goldBonus;
+      recHits.push(skill);
+    } else {
+      others.push(skill);
+    }
+  }
+
+  return {
+    card,
+    score,
+    skills,
+    sortedSkills: [...superHits, ...recHits, ...others],
+    superHitCount: superHits.length,
+    recommendedHitCount: recHits.length,
+  };
 }
 
 export function getTypeStyle(type: string) {

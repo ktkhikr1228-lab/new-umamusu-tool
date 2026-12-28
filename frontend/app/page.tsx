@@ -1,32 +1,42 @@
-"use client";
+﻿"use client";
 
 import { type ReactNode, useEffect, useMemo, useState } from "react";
 import { CardSearchPanel } from "../src/components/card-search-panel";
 import { DeckSlot } from "../src/components/deck-slot";
 import { SkillList } from "../src/components/skill-list";
+import { UmaDbPanel } from "../src/components/umadb-panel";
+import { getCourseGuaranteedGreenSkills } from "../src/lib/course-green-skills";
 import { RaceData, StrategyDetail, SupportCard, UsageMode } from "../src/lib/types";
 import {
   cn,
   filterSkillsForUsageMode,
   getCardSkills,
-  scoreCard,
+  prepareCardItem,
 } from "../src/lib/utils";
 
 import cardsData from "../src/data/cards.json";
 import raceDataRaw from "../src/data/race_data.json";
+import skillDbIdsRaw from "../src/data/skill_db_ids.json";
+import skillMasterRaw from "../src/data/skill_master.json";
 
 const STRATEGY_ORDER = ["逃げ", "先行", "差し", "追込"];
-const CONTACT_FORM_URL =
-  "https://docs.google.com/forms/d/e/1FAIpQLSfGUiRhR6bkJ3V54ywE-D9R_s5LJKAlppjFP2qt4YWFaYucuA/viewform";
+const CONTACT_FORM_URL = "https://docs.google.com/forms/d/e/1FAIpQLSfGUiRhR6bkJ3V54ywE-D9R_s5LJKAlppjFP2qt4YWFaYucuA/viewform";
 const DECK_STORAGE_KEY = "uma-tool-deck-v1"; // 旧形式(単一編成)。移行用に参照のみ
 const DECKS_STORAGE_KEY = "uma-tool-decks-v1"; // 旧形式(共通3編成)。移行用に参照のみ
-const MODE_DECKS_STORAGE_KEY = "uma-tool-mode-decks-v1";
+const MODE_DECKS_STORAGE_KEY = "uma-tool-mode-decks-v1"; // 旧形式(全コース共通)。移行用に参照のみ
+const RACE_DECKS_STORAGE_KEY = "uma-tool-race-decks-v2"; // コース×脚質別保存
+const CUSTOM_SKILLS_STORAGE_KEY = "uma-tool-custom-skills-v1";
 const DECK_SLOT_COUNT = 3;
 
 type DeckStore = { active: number; slots: number[][] };
 type ModeDeckStore = Record<UsageMode, DeckStore>;
+type RaceDeckStoreMap = Record<string, ModeDeckStore>;
+type CustomSkillsMap = Record<string, string[]>;
+
 const INITIAL_CARDS = cardsData as SupportCard[];
 const INITIAL_RACE_DATA = raceDataRaw as unknown as RaceData;
+const SKILL_DB_IDS = skillDbIdsRaw as Record<string, number>;
+const SKILL_MASTER = skillMasterRaw as string[];
 const INITIAL_RACE = Object.keys(INITIAL_RACE_DATA)[0] || "";
 
 const emptyStrategyDetail: StrategyDetail = {
@@ -44,6 +54,10 @@ const USAGE_MODE_OPTIONS: Array<{
   { value: "factor", label: "因子周回", shortLabel: "周回" },
   { value: "training", label: "本育成", shortLabel: "本番" },
 ];
+
+function makeContextKey(race: string, strategy: string): string {
+  return `${race}::${strategy}`;
+}
 
 function idsToCards(ids: unknown, cards: SupportCard[]): SupportCard[] {
   if (!Array.isArray(ids)) return [];
@@ -82,9 +96,7 @@ function emptyModeDeckStore(): ModeDeckStore {
   };
 }
 
-function loadModeDeckStore(): ModeDeckStore {
-  if (typeof window === "undefined") return emptyModeDeckStore();
-
+function loadLegacyModeDeckStore(): ModeDeckStore | null {
   try {
     const modeRaw = window.localStorage.getItem(MODE_DECKS_STORAGE_KEY);
     if (modeRaw) {
@@ -94,97 +106,105 @@ function loadModeDeckStore(): ModeDeckStore {
       if (factor && training) return { factor, training };
     }
 
-    // 旧形式の共通編成は因子周回用として引き継ぐ。
     const previousRaw = window.localStorage.getItem(DECKS_STORAGE_KEY);
     if (previousRaw) {
       const factor = toDeckStore(JSON.parse(previousRaw));
       if (factor) return { factor, training: emptyDeckStore() };
     }
 
-    // 旧形式(単一編成)からの移行
     const legacy = window.localStorage.getItem(DECK_STORAGE_KEY);
     if (legacy) {
-      const ids = JSON.parse(legacy) as unknown;
-      const factor = emptyDeckStore();
-      if (Array.isArray(ids)) factor.slots[0] = ids as number[];
-      return { factor, training: emptyDeckStore() };
+      const parsed = JSON.parse(legacy);
+      if (Array.isArray(parsed)) {
+        const slots = Array.from({ length: DECK_SLOT_COUNT }, (_, index) =>
+          index === 0 ? (parsed as number[]) : []
+        );
+        return { factor: { active: 0, slots }, training: emptyDeckStore() };
+      }
     }
   } catch {
-    // fall through
+    // ignore malformed storage
   }
-  return emptyModeDeckStore();
+  return null;
+}
+
+function loadRaceDeckStoreMap(defaultKey: string): RaceDeckStoreMap {
+  if (typeof window === "undefined") return {};
+
+  try {
+    const raw = window.localStorage.getItem(RACE_DECKS_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Record<string, Partial<ModeDeckStore>>;
+      if (parsed && typeof parsed === "object") {
+        const sanitized: RaceDeckStoreMap = {};
+        for (const [k, v] of Object.entries(parsed)) {
+          const factor = toDeckStore(v?.factor);
+          const training = toDeckStore(v?.training);
+          if (factor && training) {
+            sanitized[k] = { factor, training };
+          }
+        }
+        return sanitized;
+      }
+    }
+
+    const migrated = loadLegacyModeDeckStore();
+    if (migrated && defaultKey) {
+      return { [defaultKey]: migrated };
+    }
+  } catch {
+    // ignore malformed storage
+  }
+  return {};
+}
+
+function loadCustomSkillsMap(): CustomSkillsMap {
+  if (typeof window === "undefined") return {};
+  try {
+    const raw = window.localStorage.getItem(CUSTOM_SKILLS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return {};
+    const out: CustomSkillsMap = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (Array.isArray(v)) {
+        out[k] = v.filter((s): s is string => typeof s === "string" && s.trim().length > 0);
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
 }
 
 export default function Home() {
   const [searchKeyword, setSearchKeyword] = useState("");
   const [activeFilter, setActiveFilter] = useState("すべて");
+  const [activeRarity, setActiveRarity] = useState("すべて");
   const cards = INITIAL_CARDS;
   const raceData = INITIAL_RACE_DATA;
-  const [modeDecks, setModeDecks] = useState<ModeDeckStore>(emptyModeDeckStore);
+  const [raceDecksMap, setRaceDecksMap] = useState<RaceDeckStoreMap>({});
+  const [customSkillsMap, setCustomSkillsMap] = useState<CustomSkillsMap>({});
   const [selectedRace, setSelectedRace] = useState(INITIAL_RACE);
   const [strategy, setStrategy] = useState("先行");
   const [usageMode, setUsageMode] = useState<UsageMode>("factor");
   const [mobileTab, setMobileTab] = useState<MobileTab>("search");
   const [deckRestored, setDeckRestored] = useState(false);
-  const [saveFlash, setSaveFlash] = useState(false);
-  const activeSlot = modeDecks[usageMode].active;
-  const deck = useMemo(
-    () => idsToCards(modeDecks[usageMode].slots[activeSlot], cards),
-    [activeSlot, cards, modeDecks, usageMode]
-  );
-  const trainingDeck = useMemo(() => {
-    const trainingStore = modeDecks.training;
-    return idsToCards(
-      trainingStore.slots[trainingStore.active],
-      cards
-    );
-  }, [cards, modeDecks.training]);
+  const [draggedSlotIndex, setDraggedSlotIndex] = useState<number | null>(null);
+  const [draggedSearchCard, setDraggedSearchCard] = useState<SupportCard | null>(null);
+  const [dragOverSlotIndex, setDragOverSlotIndex] = useState<number | null>(null);
+  const [showCustomInput, setShowCustomInput] = useState(false);
+  const [customSkillDraft, setCustomSkillDraft] = useState("");
+  // 単一マウント制御: SSR時はデスクトップ側のみ描画し、HTML二重出力(4.39MB肥大化)を防ぐ
+  const [isDesktop, setIsDesktop] = useState(true);
 
-  // 初回マウント時にlocalStorageから編成を復元する
   useEffect(() => {
-    setModeDecks(loadModeDeckStore());
-    setDeckRestored(true);
+    const media = window.matchMedia("(min-width: 768px)");
+    const sync = () => setIsDesktop(media.matches);
+    sync();
+    media.addEventListener("change", sync);
+    return () => media.removeEventListener("change", sync);
   }, []);
-
-  // 編成が変わるたびに自動保存する(復元前の空編成で上書きしない)
-  useEffect(() => {
-    if (!deckRestored) return;
-    window.localStorage.setItem(MODE_DECKS_STORAGE_KEY, JSON.stringify(modeDecks));
-    setSaveFlash(true);
-    const timer = window.setTimeout(() => setSaveFlash(false), 1500);
-    return () => window.clearTimeout(timer);
-  }, [deckRestored, modeDecks]);
-
-  const updateCurrentDeck = (
-    update: (currentDeck: SupportCard[]) => SupportCard[]
-  ) => {
-    setModeDecks((current) => {
-      const store = current[usageMode];
-      const currentDeck = idsToCards(store.slots[store.active], cards);
-      const nextDeck = update(currentDeck).slice(0, 6);
-      const nextStore: DeckStore = {
-        active: store.active,
-        slots: store.slots.map((slot, index) =>
-          index === store.active ? nextDeck.map((card) => card.id) : slot
-        ),
-      };
-      return { ...current, [usageMode]: nextStore };
-    });
-  };
-
-  const switchDeckSlot = (slot: number) => {
-    if (slot === activeSlot) return;
-    setModeDecks((current) => ({
-      ...current,
-      [usageMode]: { ...current[usageMode], active: slot },
-    }));
-  };
-
-  const handleSkillSearch = (skill: string) => {
-    setSearchKeyword(skill);
-    setActiveFilter("すべて");
-    setMobileTab("search");
-  };
 
   const raceOptions = useMemo(() => Object.keys(raceData), [raceData]);
 
@@ -206,6 +226,113 @@ export default function Home() {
     ? strategy
     : strategyOptions[0] || "";
 
+  const contextKey = useMemo(
+    () => makeContextKey(selectedRace, effectiveStrategy),
+    [selectedRace, effectiveStrategy]
+  );
+
+  // 初回マウント時に localStorage からコース×脚質別編成とカスタムスキルを復元
+  useEffect(() => {
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (cancelled) return;
+      setRaceDecksMap(loadRaceDeckStoreMap(makeContextKey(INITIAL_RACE, "先行")));
+      setCustomSkillsMap(loadCustomSkillsMap());
+      setDeckRestored(true);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // 編成が変わるたびに自動保存
+  useEffect(() => {
+    if (!deckRestored) return;
+    window.localStorage.setItem(RACE_DECKS_STORAGE_KEY, JSON.stringify(raceDecksMap));
+  }, [deckRestored, raceDecksMap]);
+
+  // カスタムスキルが変わるたびに自動保存
+  useEffect(() => {
+    if (!deckRestored) return;
+    window.localStorage.setItem(
+      CUSTOM_SKILLS_STORAGE_KEY,
+      JSON.stringify(customSkillsMap)
+    );
+  }, [deckRestored, customSkillsMap]);
+
+  const modeDecks: ModeDeckStore = useMemo(
+    () => raceDecksMap[contextKey] || emptyModeDeckStore(),
+    [contextKey, raceDecksMap]
+  );
+
+  const activeSlot = modeDecks[usageMode].active;
+
+  const deck = useMemo(
+    () => idsToCards(modeDecks[usageMode].slots[activeSlot], cards),
+    [activeSlot, cards, modeDecks, usageMode]
+  );
+
+  const trainingDeck = useMemo(() => {
+    const trainingStore = modeDecks.training;
+    return idsToCards(trainingStore.slots[trainingStore.active], cards);
+  }, [cards, modeDecks.training]);
+
+  const updateCurrentDeck = (
+    update: (currentDeck: SupportCard[]) => SupportCard[]
+  ) => {
+    setRaceDecksMap((prevMap) => {
+      const current = prevMap[contextKey] || emptyModeDeckStore();
+      const store = current[usageMode];
+      const currentDeck = idsToCards(store.slots[store.active], cards);
+      const nextDeck = update(currentDeck).slice(0, 6);
+      const nextStore: DeckStore = {
+        active: store.active,
+        slots: store.slots.map((slot, index) =>
+          index === store.active ? nextDeck.map((card) => card.id) : slot
+        ),
+      };
+      return {
+        ...prevMap,
+        [contextKey]: { ...current, [usageMode]: nextStore },
+      };
+    });
+  };
+
+
+  const handleSkillSearch = (skill: string) => {
+    setSearchKeyword(skill);
+    setActiveFilter("すべて");
+    setMobileTab("search");
+  };
+
+  const currentCustomSkills = useMemo(
+    () => customSkillsMap[contextKey] || [],
+    [contextKey, customSkillsMap]
+  );
+
+  const addCustomSkill = () => {
+    const value = customSkillDraft.trim();
+    if (!value) return;
+    setCustomSkillsMap((prev) => {
+      const list = prev[contextKey] || [];
+      if (list.includes(value)) return prev;
+      return { ...prev, [contextKey]: [...list, value] };
+    });
+    setCustomSkillDraft("");
+  };
+
+  const removeCustomSkill = (skill: string) => {
+    setCustomSkillsMap((prev) => {
+      const list = prev[contextKey] || [];
+      return { ...prev, [contextKey]: list.filter((s) => s !== skill) };
+    });
+  };
+
+  const courseGreenSkills = useMemo(
+    () => getCourseGuaranteedGreenSkills(selectedRace),
+    [selectedRace]
+  );
+
   const currentStrategyDetail = useMemo(() => {
     if (!selectedRace || !raceData[selectedRace] || !effectiveStrategy) {
       return emptyStrategyDetail;
@@ -213,8 +340,11 @@ export default function Home() {
 
     const detail = raceData[selectedRace][effectiveStrategy];
     if (!detail || Array.isArray(detail)) return emptyStrategyDetail;
-    return detail;
-  }, [effectiveStrategy, raceData, selectedRace]);
+    return {
+      super_recommended: [...detail.super_recommended, ...currentCustomSkills],
+      recommended: [...detail.recommended, ...courseGreenSkills],
+    };
+  }, [courseGreenSkills, currentCustomSkills, effectiveStrategy, raceData, selectedRace]);
 
   const trainingStrategyDetail = useMemo(() => {
     const superRecommended = filterSkillsForUsageMode(
@@ -309,8 +439,25 @@ export default function Home() {
     [visibleStrategyDetail, deckSkills]
   );
 
+  const coveredFactorSkills = useMemo(
+    () =>
+      allTargetSkills.filter((skill) => deckSkills.has(skill)),
+    [allTargetSkills, deckSkills]
+  );
+
+  const missingSuperSet = useMemo(
+    () => new Set(missingSuperSkills),
+    [missingSuperSkills]
+  );
+
+  const missingRecommendedSet = useMemo(
+    () => new Set(missingRecommendedSkills),
+    [missingRecommendedSkills]
+  );
+
+  // Setベースの事前スコア計算＋ヒットスキル先頭ソート
   const displayedCards = useMemo(() => {
-    let filtered = [...cards];
+    let filtered = cards;
 
     if (activeFilter !== "すべて") {
       filtered =
@@ -322,37 +469,47 @@ export default function Home() {
           : filtered.filter((card) => card.type.includes(activeFilter));
     }
 
-    if (searchKeyword.trim() !== "") {
-      const keyword = searchKeyword.toLowerCase();
-      filtered = filtered.filter((card) => {
-        const allSkills = getCardSkills(card, usageMode);
-        return (
-          card.name.toLowerCase().includes(keyword) ||
-          card.char.toLowerCase().includes(keyword) ||
-          card.card.toLowerCase().includes(keyword) ||
-          allSkills.some((skill) => skill.toLowerCase().includes(keyword))
-        );
-      });
+    if (activeRarity !== "すべて") {
+      filtered = filtered.filter((card) => card.rarity === activeRarity);
     }
 
-    filtered = filtered.sort(
-      (a, b) =>
-        scoreCard(b, missingSuperSkills, missingRecommendedSkills, usageMode) -
-        scoreCard(a, missingSuperSkills, missingRecommendedSkills, usageMode)
-    );
+    const keyword = searchKeyword.trim().toLowerCase();
+    const prepared = filtered
+      .map((card) =>
+        prepareCardItem(card, missingSuperSet, missingRecommendedSet, usageMode)
+      )
+      .filter((item) => {
+        if (!keyword) return true;
+        return (
+          item.card.name.toLowerCase().includes(keyword) ||
+          item.card.char.toLowerCase().includes(keyword) ||
+          item.card.card.toLowerCase().includes(keyword) ||
+          item.skills.some((skill) => skill.toLowerCase().includes(keyword))
+        );
+      });
 
-    return filtered;
+    prepared.sort((a, b) => b.score - a.score);
+    return prepared;
   }, [
     activeFilter,
+    activeRarity,
     cards,
-    missingRecommendedSkills,
-    missingSuperSkills,
+    missingRecommendedSet,
+    missingSuperSet,
     searchKeyword,
     usageMode,
   ]);
 
+  // 同一キャラのサポカ重複編成をガード
   const addToDeck = (card: SupportCard) => {
-    if (deck.length >= 6 || deck.some((deckCard) => deckCard.id === card.id)) {
+    if (
+      deck.length >= 6 ||
+      deck.some(
+        (deckCard) =>
+          deckCard.id === card.id ||
+          (Boolean(card.char) && deckCard.char === card.char)
+      )
+    ) {
       return;
     }
     updateCurrentDeck((currentDeck) => [...currentDeck, card]);
@@ -365,39 +522,74 @@ export default function Home() {
     );
   };
 
+  const moveDeckCard = (fromIndex: number, toIndex: number) => {
+    if (fromIndex === toIndex) return;
+    updateCurrentDeck((currentDeck) => {
+      if (fromIndex < 0 || fromIndex >= currentDeck.length) return currentDeck;
+      const next = [...currentDeck];
+      const [moved] = next.splice(fromIndex, 1);
+      const clampedTo = Math.max(0, Math.min(toIndex, next.length));
+      next.splice(clampedTo, 0, moved);
+      return next;
+    });
+  };
+
+  const dropCardToSlot = (card: SupportCard, targetSlotIndex: number) => {
+    updateCurrentDeck((currentDeck) => {
+      if (currentDeck.some((deckCard) => deckCard.id === card.id)) {
+        return currentDeck;
+      }
+      const hasSameCharElsewhere = currentDeck.some(
+        (deckCard, idx) =>
+          idx !== targetSlotIndex && Boolean(card.char) && deckCard.char === card.char
+      );
+      if (hasSameCharElsewhere) return currentDeck;
+      if (targetSlotIndex < currentDeck.length) {
+        const next = [...currentDeck];
+        next[targetSlotIndex] = card;
+        return next;
+      }
+      if (currentDeck.length >= 6) return currentDeck;
+      return [...currentDeck, card];
+    });
+  };
+
   const cardSearchPanelProps = {
     searchKeyword,
     onSearchChange: setSearchKeyword,
     activeFilter,
     onFilterChange: setActiveFilter,
+    activeRarity,
+    onRarityChange: setActiveRarity,
     usageMode,
     displayedCards,
     deck,
-    missingSuperSkills,
-    missingRecommendedSkills,
+    missingSuperSet,
+    missingRecommendedSet,
     onAddCard: addToDeck,
     onSkillClick: handleSkillSearch,
+    draggingCardId: draggedSearchCard?.id ?? null,
+    onCardDragStart: (card: SupportCard) => {
+      setDraggedSlotIndex(null);
+      setDraggedSearchCard(card);
+    },
+    onCardDragEnd: () => {
+      setDraggedSearchCard(null);
+      setDragOverSlotIndex(null);
+    },
   };
 
   const renderDeckActionButtons = (compact = false) => (
-    <>
-      <span
-        className={`whitespace-nowrap text-[11px] transition-colors ${
-          saveFlash ? "font-semibold text-emerald-600" : "text-muted-foreground"
-        }`}
-      >
-        {saveFlash ? "保存しました ✓" : "自動保存"}
-      </span>
-      <button
-        onClick={() => updateCurrentDeck(() => [])}
-        className={cn(
-          "material-button-secondary flex items-center justify-center gap-1.5 whitespace-nowrap rounded-md text-xs font-semibold transition",
-          compact ? "min-w-[92px] px-3 py-1.5" : "min-w-[64px] px-2.5 py-1.5"
-        )}
-      >
-        {compact ? "編成クリア" : "クリア"}
-      </button>
-    </>
+    <button
+      type="button"
+      onClick={() => updateCurrentDeck(() => [])}
+      className={cn(
+        "material-button-secondary flex items-center justify-center gap-1.5 whitespace-nowrap rounded-md text-xs font-semibold transition",
+        compact ? "min-w-[92px] px-3 py-1.5" : "min-w-[64px] px-2.5 py-1.5"
+      )}
+    >
+      {compact ? "編成クリア" : "クリア"}
+    </button>
   );
 
   const renderRaceHeader = (compact = false) => {
@@ -444,6 +636,7 @@ export default function Home() {
               {USAGE_MODE_OPTIONS.map((option) => (
                 <button
                   key={option.value}
+                  type="button"
                   onClick={() => setUsageMode(option.value)}
                   className={cn(
                     "min-w-[48px] whitespace-nowrap rounded px-2 py-1 text-xs font-semibold transition",
@@ -467,6 +660,7 @@ export default function Home() {
                   return (
                     <button
                       key={option}
+                      type="button"
                       onClick={() => {
                         if (isAvailable) setStrategy(option);
                       }}
@@ -502,7 +696,7 @@ export default function Home() {
     }
 
     return (
-      <header className="flex-shrink-0 border-b border-border bg-card px-6 py-4">
+      <header className="flex-shrink-0 border-b border-border bg-card px-6 py-2.5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex min-w-0 flex-wrap items-center gap-3">
             <h1 className="flex items-center gap-2 whitespace-nowrap text-base font-semibold text-card-foreground">
@@ -539,6 +733,7 @@ export default function Home() {
                     return (
                       <button
                         key={option}
+                        type="button"
                         onClick={() => {
                           if (isAvailable) setStrategy(option);
                         }}
@@ -574,6 +769,7 @@ export default function Home() {
               {USAGE_MODE_OPTIONS.map((option) => (
                 <button
                   key={option.value}
+                  type="button"
                   onClick={() => setUsageMode(option.value)}
                   className={cn(
                     "min-w-[72px] whitespace-nowrap rounded px-3 py-1 text-xs font-semibold transition",
@@ -604,74 +800,130 @@ export default function Home() {
   };
 
   const renderSkillPanel = () => (
-    <section className="flex-shrink-0 overflow-hidden rounded-lg border border-border bg-card px-4 py-3">
-      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-        <p className="text-xs text-muted-foreground">
+    <section className="flex-shrink-0 overflow-hidden rounded-lg border border-border bg-card px-4 py-2">
+      <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
+        <p className="text-[11px] text-muted-foreground">
           {usageMode === "training"
-            ? "本育成サポカ6枚にないスキルを、親因子候補として引き継げます。"
-            : "本育成サポカにないスキルだけを、親因子で補う候補として表示しています。"}
+            ? "本育成6枚にないスキルを親因子候補に引き継ぎ（確定緑自動補完）"
+            : "本育成サポカにない親因子候補スキルを表示中"}
         </p>
-        {usageMode === "training" ? (
+        <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={() => {
-              setUsageMode("factor");
-              setMobileTab("skills");
-            }}
-            className="material-button-primary rounded-md px-3 py-1.5 text-xs font-semibold"
+            onClick={() => setShowCustomInput((v) => !v)}
+            className="material-button-secondary rounded-md px-2.5 py-1 text-[11px] font-semibold"
           >
-            因子周回へ引き継ぐ
+            {showCustomInput ? "追加欄を閉じる" : "＋スキル追加"}
           </button>
-        ) : null}
+          {usageMode === "training" ? (
+            <button
+              type="button"
+              onClick={() => {
+                setUsageMode("factor");
+                setMobileTab("skills");
+              }}
+              className="material-button-primary rounded-md px-3 py-1.5 text-xs font-semibold"
+            >
+              因子周回へ引き継ぐ
+            </button>
+          ) : null}
+        </div>
       </div>
+
+      {showCustomInput ? (
+        <div className="mb-3 rounded-md border border-border bg-secondary/40 p-2.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              type="text"
+              list="uma-skill-master-list"
+              value={customSkillDraft}
+              onChange={(e) => setCustomSkillDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  addCustomSkill();
+                }
+              }}
+              placeholder="ガイド外の欲しいスキルを追加（例: 地固め）"
+              className="min-w-[200px] flex-1 rounded-md border border-input bg-card px-2.5 py-1 text-xs outline-none focus:ring-2 focus:ring-ring"
+            />
+            <datalist id="uma-skill-master-list">
+              {SKILL_MASTER.map((name) => (
+                <option key={name} value={name} />
+              ))}
+            </datalist>
+            <button
+              type="button"
+              onClick={addCustomSkill}
+              className="material-button-primary rounded-md px-3 py-1 text-xs font-semibold"
+            >
+              追加
+            </button>
+          </div>
+          {currentCustomSkills.length > 0 ? (
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              {currentCustomSkills.map((skill) => (
+                <button
+                  key={skill}
+                  type="button"
+                  onClick={() => removeCustomSkill(skill)}
+                  title="クリックで削除"
+                  className="rounded border border-sky-300 bg-sky-50 px-2 py-0.5 text-[10px] font-semibold text-sky-700 hover:bg-sky-100"
+                >
+                  {skill} ×
+                </button>
+              ))}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
       <SkillList
         strategyDetail={visibleStrategyDetail}
         deckSkills={deckSkills}
         onSkillClick={handleSkillSearch}
       />
+
+      {usageMode === "factor" ? (
+        <UmaDbPanel
+          missingSuperSkills={missingSuperSkills}
+          missingRecommendedSkills={missingRecommendedSkills}
+          coveredSkills={coveredFactorSkills}
+          skillDbIds={SKILL_DB_IDS}
+        />
+      ) : null}
     </section>
   );
 
-  const renderDeckSlotTabs = () => (
-    <div className="flex items-center gap-1" role="tablist" aria-label="編成スロット">
-      {Array.from({ length: DECK_SLOT_COUNT }).map((_, slot) => (
-        <button
-          key={slot}
-          type="button"
-          role="tab"
-          aria-selected={slot === activeSlot}
-          onClick={() => switchDeckSlot(slot)}
-          title={`編成${slot + 1}に切り替え`}
-          className={cn(
-            "rounded-md px-2.5 py-1 text-xs font-semibold transition",
-            slot === activeSlot
-              ? "material-button-primary"
-              : "bg-secondary text-secondary-foreground hover:bg-muted"
-          )}
-        >
-          {slot + 1}
-        </button>
-      ))}
-    </div>
-  );
-
-  const renderDeckGrid = (columns: 2 | 3, headerActions?: ReactNode) => (
-    <section className="min-h-0 rounded-lg border border-border bg-card p-4 pb-6">
-      <div className="mb-3 flex items-center justify-between gap-3">
+  const renderDeckGrid = (
+    columns: 2 | 3,
+    headerActions?: ReactNode,
+    fillHeight = false
+  ) => (
+    <section
+      className={cn(
+        "min-h-0 rounded-lg border border-border bg-card p-3",
+        fillHeight && "flex h-full flex-col"
+      )}
+    >
+      <div className="mb-2 flex shrink-0 items-center justify-between gap-3">
         <div className="flex items-center gap-2">
-          <h2 className="text-sm font-semibold text-card-foreground">
-            編成
-          </h2>
+          <h2 className="text-sm font-semibold text-card-foreground">編成</h2>
           <span className="text-xs font-semibold text-card-foreground">
             {deck.length}/6枚
           </span>
         </div>
         <div className="flex shrink-0 items-center gap-2">
-          {renderDeckSlotTabs()}
           {headerActions}
         </div>
       </div>
-      <div className={columns === 2 ? "grid grid-cols-2 gap-3" : "grid grid-cols-3 gap-3"}>
+      <div
+        className={cn(
+          "grid gap-2.5",
+          columns === 2 ? "grid-cols-2" : "grid-cols-3",
+          fillHeight && "min-h-0 flex-1 grid-rows-2"
+        )}
+      >
         {Array.from({ length: 6 }).map((_, index) => (
           <DeckSlot
             key={index}
@@ -680,6 +932,38 @@ export default function Home() {
             allTargetSkills={allTargetSkills}
             usageMode={usageMode}
             onRemove={() => removeFromDeck(deck[index])}
+            fillHeight={fillHeight}
+            isDragging={draggedSlotIndex === index}
+            isDragOver={
+              dragOverSlotIndex === index &&
+              ((draggedSlotIndex !== null && draggedSlotIndex !== index) ||
+                draggedSearchCard !== null)
+            }
+            onDragStart={() => {
+              setDraggedSearchCard(null);
+              setDraggedSlotIndex(index);
+            }}
+            onDragOver={(event) => {
+              event.preventDefault();
+              if (dragOverSlotIndex !== index) {
+                setDragOverSlotIndex(index);
+              }
+            }}
+            onDrop={() => {
+              if (draggedSlotIndex !== null) {
+                moveDeckCard(draggedSlotIndex, index);
+              } else if (draggedSearchCard !== null) {
+                dropCardToSlot(draggedSearchCard, index);
+              }
+              setDraggedSlotIndex(null);
+              setDraggedSearchCard(null);
+              setDragOverSlotIndex(null);
+            }}
+            onDragEnd={() => {
+              setDraggedSlotIndex(null);
+              setDraggedSearchCard(null);
+              setDragOverSlotIndex(null);
+            }}
           />
         ))}
       </div>
@@ -696,6 +980,7 @@ export default function Home() {
     suffix?: string;
   }) => (
     <button
+      type="button"
       onClick={() => setMobileTab(tab)}
       className={cn(
         "flex flex-1 flex-col items-center justify-center rounded-lg px-2 py-2 text-xs font-semibold transition-colors",
@@ -709,56 +994,58 @@ export default function Home() {
     </button>
   );
 
-  return (
-    <>
-      <div className="hidden h-screen overflow-hidden bg-background font-sans text-foreground md:flex">
+  if (isDesktop) {
+    return (
+      <div className="flex h-screen overflow-hidden bg-background font-sans text-foreground">
         <CardSearchPanel {...cardSearchPanelProps} />
 
         <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
           {renderRaceHeader()}
 
-          <div className="flex-1 overflow-hidden px-4 pb-4 pt-3">
-            <div className="mx-auto flex h-full max-w-5xl flex-col gap-3">
+          <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-3 pt-2.5">
+            <div className="mx-auto flex h-full min-h-[540px] max-w-5xl flex-col gap-2.5">
               {renderSkillPanel()}
               <div className="min-h-0 flex-1">
-                {renderDeckGrid(3, renderDeckActionButtons(true))}
+                {renderDeckGrid(3, renderDeckActionButtons(true), true)}
               </div>
             </div>
           </div>
         </div>
       </div>
+    );
+  }
 
-      <div className="flex h-[100dvh] flex-col overflow-hidden bg-background font-sans text-foreground md:hidden">
-        {renderRaceHeader(true)}
+  return (
+    <div className="flex h-[100dvh] flex-col overflow-hidden bg-background font-sans text-foreground">
+      {renderRaceHeader(true)}
 
-        <main className="min-h-0 flex-1 overflow-hidden px-3 pb-3 pt-2">
-          {mobileTab === "search" ? (
-            <CardSearchPanel {...cardSearchPanelProps} variant="embedded" />
-          ) : null}
+      <main className="min-h-0 flex-1 overflow-hidden px-3 pb-3 pt-2">
+        {mobileTab === "search" ? (
+          <CardSearchPanel {...cardSearchPanelProps} variant="embedded" />
+        ) : null}
 
-          {mobileTab === "skills" ? (
-            <div className="custom-scrollbar h-full overflow-y-auto">
-              {renderSkillPanel()}
-            </div>
-          ) : null}
+        {mobileTab === "skills" ? (
+          <div className="custom-scrollbar h-full overflow-y-auto">
+            {renderSkillPanel()}
+          </div>
+        ) : null}
 
-          {mobileTab === "deck" ? (
-            <div className="custom-scrollbar h-full overflow-y-auto">
-              {renderDeckGrid(2, renderDeckActionButtons())}
-            </div>
-          ) : null}
-        </main>
+        {mobileTab === "deck" ? (
+          <div className="custom-scrollbar h-full overflow-y-auto">
+            {renderDeckGrid(2, renderDeckActionButtons())}
+          </div>
+        ) : null}
+      </main>
 
-        <nav className="grid grid-cols-3 gap-2 border-t-2 border-border bg-card p-2">
-          {renderMobileNavButton({ tab: "search", label: "サポカ探し" })}
-          {renderMobileNavButton({ tab: "skills", label: "スキル" })}
-          {renderMobileNavButton({
-            tab: "deck",
-            label: "編成",
-            suffix: `${deck.length}/6`,
-          })}
-        </nav>
-      </div>
-    </>
+      <nav className="grid grid-cols-3 gap-2 border-t-2 border-border bg-card p-2">
+        {renderMobileNavButton({ tab: "search", label: "サポカ探し" })}
+        {renderMobileNavButton({ tab: "skills", label: "スキル" })}
+        {renderMobileNavButton({
+          tab: "deck",
+          label: "編成",
+          suffix: `${deck.length}/6`,
+        })}
+      </nav>
+    </div>
   );
 }
