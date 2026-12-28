@@ -1,8 +1,8 @@
-"""GameToraのskillsデータから全スキル名のマスターリストを作る。
+"""GameToraのskillsデータから全スキル名のマスターリストとウマ娘DB用groupIdマップを作る。
 
 使い方(backendディレクトリで):
 
-  # GameToraから最新を取得して skill_master.json を生成
+  # GameToraから最新を取得して skill_master.json と skill_db_ids.json を生成
   python tools/build_skill_master.py --download-latest
 
   # 手動ダウンロードしたJSONから生成
@@ -15,7 +15,9 @@
 書き換えずに失敗する(--max-shrink で変更、--allow-shrink で無効)。毎日のデータ更新の
 ワークフロー(.github/workflows/update-gametora-data.yml)からも、この仕組みで呼ばれる。
 
-出力: frontend/src/data/skill_master.json (スキル名のソート済み配列)
+出力:
+  - frontend/src/data/skill_master.json (スキル名のソート済み配列)
+  - frontend/src/data/skill_db_ids.json (スキル名 -> ウマ娘DB commonSkillFactors用 groupId)
 """
 from __future__ import annotations
 
@@ -38,6 +40,7 @@ from import_gametora_cards import (  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_OUTPUT = REPO_ROOT / "frontend" / "src" / "data" / "skill_master.json"
+DEFAULT_DB_IDS_OUTPUT = REPO_ROOT / "frontend" / "src" / "data" / "skill_db_ids.json"
 RACE_DATA_PATH = REPO_ROOT / "frontend" / "src" / "data" / "race_data.json"
 
 NAME_KEYS = ("jpname", "name_jp", "name_ja", "name_jpn", "name", "title_ja")
@@ -50,6 +53,36 @@ def extract_skill_names(skills_data) -> list[str]:
         if name:
             names.add(str(name).strip())
     return sorted(names)
+
+
+def extract_skill_db_ids(skills_data) -> dict[str, int]:
+    """GameToraのskillsデータから スキル名 -> ウマ娘DB groupId (id // 10) を抽出する。
+
+    白因子(rarity=1)を優先して採用し、同名スキルが複数ある場合は小さいrarity(下位白スキル)を優先する。
+    """
+    best: dict[str, tuple[int, int]] = {}
+    for skill in as_records(skills_data):
+        name = pick(skill, NAME_KEYS)
+        raw_id = skill.get("id") if isinstance(skill, dict) else None
+        if not name or raw_id is None:
+            continue
+        try:
+            skill_id = int(raw_id)
+        except (TypeError, ValueError):
+            continue
+        if skill_id < 100000:
+            continue
+        group_id = skill_id // 10
+        rarity = skill.get("rarity") if isinstance(skill, dict) else 99
+        try:
+            rarity_rank = int(rarity)
+        except (TypeError, ValueError):
+            rarity_rank = 99
+        key = str(name).strip()
+        if key not in best or rarity_rank < best[key][0]:
+            best[key] = (rarity_rank, group_id)
+
+    return {name: pair[1] for name, pair in sorted(best.items())}
 
 
 def download_skills_data() -> object:
@@ -138,6 +171,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--input", type=Path, help="手動取得したskills JSON")
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     parser.add_argument(
+        "--db-ids-output",
+        type=Path,
+        default=None,
+        help="ウマ娘DB用 groupId マップの出力先(省略時は --output が既定のとき skill_db_ids.json へ出力)",
+    )
+    parser.add_argument(
         "--max-shrink", type=float, default=0.05,
         help="既存より何割まで減ってよいか(既定 0.05)",
     )
@@ -188,6 +227,15 @@ def main(argv: list[str] | None = None) -> int:
     added = len(set(names) - set(existing))
     removed = len(set(existing) - set(names))
     print(f"{len(names)} 件のスキル名を {args.output} に書き出しました。(追加 {added} / 削除 {removed})")
+
+    db_ids_output = args.db_ids_output
+    if db_ids_output is None and args.output.resolve() == DEFAULT_OUTPUT.resolve():
+        db_ids_output = DEFAULT_DB_IDS_OUTPUT
+    if db_ids_output is not None:
+        db_ids = extract_skill_db_ids(skills_data)
+        if db_ids:
+            write_json(db_ids_output, db_ids)
+            print(f"{len(db_ids)} 件のウマ娘DB用 groupId を {db_ids_output} に書き出しました。")
 
     if args.check:
         return check_against_master(set(names))
