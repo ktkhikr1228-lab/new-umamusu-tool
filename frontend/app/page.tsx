@@ -3,9 +3,13 @@
 import { type ReactNode, useEffect, useMemo, useState } from "react";
 import { CardSearchPanel } from "../src/components/card-search-panel";
 import { DeckSlot } from "../src/components/deck-slot";
+import { RaceHeader } from "../src/components/race-header";
 import { SkillList } from "../src/components/skill-list";
 import { UmaDbPanel } from "../src/components/umadb-panel";
+import { useDeckStorage } from "../src/hooks/use-deck-storage";
 import { getCourseGuaranteedGreenSkills } from "../src/lib/course-green-skills";
+import { idsToCards, makeContextKey } from "../src/lib/deck-storage";
+import { STRATEGY_ORDER } from "../src/lib/strategies";
 import { RaceData, StrategyDetail, SupportCard, UsageMode } from "../src/lib/types";
 import {
   cn,
@@ -19,25 +23,14 @@ import raceDataRaw from "../src/data/race_data.json";
 import skillDbIdsRaw from "../src/data/skill_db_ids.json";
 import skillMasterRaw from "../src/data/skill_master.json";
 
-const STRATEGY_ORDER = ["逃げ", "先行", "差し", "追込"];
-const CONTACT_FORM_URL = "https://docs.google.com/forms/d/e/1FAIpQLSfGUiRhR6bkJ3V54ywE-D9R_s5LJKAlppjFP2qt4YWFaYucuA/viewform";
-const DECK_STORAGE_KEY = "uma-tool-deck-v1"; // 旧形式(単一編成)。移行用に参照のみ
-const DECKS_STORAGE_KEY = "uma-tool-decks-v1"; // 旧形式(共通3編成)。移行用に参照のみ
-const MODE_DECKS_STORAGE_KEY = "uma-tool-mode-decks-v1"; // 旧形式(全コース共通)。移行用に参照のみ
-const RACE_DECKS_STORAGE_KEY = "uma-tool-race-decks-v2"; // コース×脚質別保存
-const CUSTOM_SKILLS_STORAGE_KEY = "uma-tool-custom-skills-v1";
-const DECK_SLOT_COUNT = 3;
-
-type DeckStore = { active: number; slots: number[][] };
-type ModeDeckStore = Record<UsageMode, DeckStore>;
-type RaceDeckStoreMap = Record<string, ModeDeckStore>;
-type CustomSkillsMap = Record<string, string[]>;
-
 const INITIAL_CARDS = cardsData as SupportCard[];
 const INITIAL_RACE_DATA = raceDataRaw as unknown as RaceData;
 const SKILL_DB_IDS = skillDbIdsRaw as Record<string, number>;
 const SKILL_MASTER = skillMasterRaw as string[];
 const INITIAL_RACE = Object.keys(INITIAL_RACE_DATA)[0] || "";
+const INITIAL_STRATEGY = "先行";
+// 旧形式の編成データの移行先
+const INITIAL_CONTEXT_KEY = makeContextKey(INITIAL_RACE, INITIAL_STRATEGY);
 
 const emptyStrategyDetail: StrategyDetail = {
   super_recommended: [],
@@ -46,150 +39,16 @@ const emptyStrategyDetail: StrategyDetail = {
 
 type MobileTab = "search" | "skills" | "deck";
 
-const USAGE_MODE_OPTIONS: Array<{
-  value: UsageMode;
-  label: string;
-  shortLabel: string;
-}> = [
-  { value: "factor", label: "因子周回", shortLabel: "周回" },
-  { value: "training", label: "本育成", shortLabel: "本番" },
-];
-
-function makeContextKey(race: string, strategy: string): string {
-  return `${race}::${strategy}`;
-}
-
-function idsToCards(ids: unknown, cards: SupportCard[]): SupportCard[] {
-  if (!Array.isArray(ids)) return [];
-  const cardById = new Map(cards.map((card) => [card.id, card]));
-  return ids
-    .map((id) => cardById.get(id as number))
-    .filter((card): card is SupportCard => Boolean(card))
-    .slice(0, 6);
-}
-
-function emptyDeckStore(): DeckStore {
-  return { active: 0, slots: Array.from({ length: DECK_SLOT_COUNT }, () => []) };
-}
-
-function toDeckStore(value: unknown): DeckStore | null {
-  if (!value || typeof value !== "object") return null;
-
-  const parsed = value as Partial<DeckStore>;
-  const slots = Array.from({ length: DECK_SLOT_COUNT }, (_, index) => {
-    const slot = parsed.slots?.[index];
-    return Array.isArray(slot) ? (slot as number[]) : [];
-  });
-  const active =
-    typeof parsed.active === "number" &&
-    parsed.active >= 0 &&
-    parsed.active < DECK_SLOT_COUNT
-      ? parsed.active
-      : 0;
-  return { active, slots };
-}
-
-function emptyModeDeckStore(): ModeDeckStore {
-  return {
-    factor: emptyDeckStore(),
-    training: emptyDeckStore(),
-  };
-}
-
-function loadLegacyModeDeckStore(): ModeDeckStore | null {
-  try {
-    const modeRaw = window.localStorage.getItem(MODE_DECKS_STORAGE_KEY);
-    if (modeRaw) {
-      const parsed = JSON.parse(modeRaw) as Partial<ModeDeckStore>;
-      const factor = toDeckStore(parsed.factor);
-      const training = toDeckStore(parsed.training);
-      if (factor && training) return { factor, training };
-    }
-
-    const previousRaw = window.localStorage.getItem(DECKS_STORAGE_KEY);
-    if (previousRaw) {
-      const factor = toDeckStore(JSON.parse(previousRaw));
-      if (factor) return { factor, training: emptyDeckStore() };
-    }
-
-    const legacy = window.localStorage.getItem(DECK_STORAGE_KEY);
-    if (legacy) {
-      const parsed = JSON.parse(legacy);
-      if (Array.isArray(parsed)) {
-        const slots = Array.from({ length: DECK_SLOT_COUNT }, (_, index) =>
-          index === 0 ? (parsed as number[]) : []
-        );
-        return { factor: { active: 0, slots }, training: emptyDeckStore() };
-      }
-    }
-  } catch {
-    // ignore malformed storage
-  }
-  return null;
-}
-
-function loadRaceDeckStoreMap(defaultKey: string): RaceDeckStoreMap {
-  if (typeof window === "undefined") return {};
-
-  try {
-    const raw = window.localStorage.getItem(RACE_DECKS_STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as Record<string, Partial<ModeDeckStore>>;
-      if (parsed && typeof parsed === "object") {
-        const sanitized: RaceDeckStoreMap = {};
-        for (const [k, v] of Object.entries(parsed)) {
-          const factor = toDeckStore(v?.factor);
-          const training = toDeckStore(v?.training);
-          if (factor && training) {
-            sanitized[k] = { factor, training };
-          }
-        }
-        return sanitized;
-      }
-    }
-
-    const migrated = loadLegacyModeDeckStore();
-    if (migrated && defaultKey) {
-      return { [defaultKey]: migrated };
-    }
-  } catch {
-    // ignore malformed storage
-  }
-  return {};
-}
-
-function loadCustomSkillsMap(): CustomSkillsMap {
-  if (typeof window === "undefined") return {};
-  try {
-    const raw = window.localStorage.getItem(CUSTOM_SKILLS_STORAGE_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object") return {};
-    const out: CustomSkillsMap = {};
-    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-      if (Array.isArray(v)) {
-        out[k] = v.filter((s): s is string => typeof s === "string" && s.trim().length > 0);
-      }
-    }
-    return out;
-  } catch {
-    return {};
-  }
-}
-
 export default function Home() {
   const [searchKeyword, setSearchKeyword] = useState("");
   const [activeFilter, setActiveFilter] = useState("すべて");
   const [activeRarity, setActiveRarity] = useState("すべて");
   const cards = INITIAL_CARDS;
   const raceData = INITIAL_RACE_DATA;
-  const [raceDecksMap, setRaceDecksMap] = useState<RaceDeckStoreMap>({});
-  const [customSkillsMap, setCustomSkillsMap] = useState<CustomSkillsMap>({});
   const [selectedRace, setSelectedRace] = useState(INITIAL_RACE);
-  const [strategy, setStrategy] = useState("先行");
+  const [strategy, setStrategy] = useState(INITIAL_STRATEGY);
   const [usageMode, setUsageMode] = useState<UsageMode>("factor");
   const [mobileTab, setMobileTab] = useState<MobileTab>("search");
-  const [deckRestored, setDeckRestored] = useState(false);
   const [draggedSlotIndex, setDraggedSlotIndex] = useState<number | null>(null);
   const [draggedSearchCard, setDraggedSearchCard] = useState<SupportCard | null>(null);
   const [dragOverSlotIndex, setDragOverSlotIndex] = useState<number | null>(null);
@@ -231,39 +90,13 @@ export default function Home() {
     [selectedRace, effectiveStrategy]
   );
 
-  // 初回マウント時に localStorage からコース×脚質別編成とカスタムスキルを復元
-  useEffect(() => {
-    let cancelled = false;
-    queueMicrotask(() => {
-      if (cancelled) return;
-      setRaceDecksMap(loadRaceDeckStoreMap(makeContextKey(INITIAL_RACE, "先行")));
-      setCustomSkillsMap(loadCustomSkillsMap());
-      setDeckRestored(true);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
-  // 編成が変わるたびに自動保存
-  useEffect(() => {
-    if (!deckRestored) return;
-    window.localStorage.setItem(RACE_DECKS_STORAGE_KEY, JSON.stringify(raceDecksMap));
-  }, [deckRestored, raceDecksMap]);
-
-  // カスタムスキルが変わるたびに自動保存
-  useEffect(() => {
-    if (!deckRestored) return;
-    window.localStorage.setItem(
-      CUSTOM_SKILLS_STORAGE_KEY,
-      JSON.stringify(customSkillsMap)
-    );
-  }, [deckRestored, customSkillsMap]);
-
-  const modeDecks: ModeDeckStore = useMemo(
-    () => raceDecksMap[contextKey] || emptyModeDeckStore(),
-    [contextKey, raceDecksMap]
-  );
+  const {
+    modeDecks,
+    updateDeckIds,
+    customSkills: currentCustomSkills,
+    addCustomSkill: saveCustomSkill,
+    removeCustomSkill,
+  } = useDeckStorage(contextKey, INITIAL_CONTEXT_KEY);
 
   const activeSlot = modeDecks[usageMode].active;
 
@@ -280,24 +113,12 @@ export default function Home() {
   const updateCurrentDeck = (
     update: (currentDeck: SupportCard[]) => SupportCard[]
   ) => {
-    setRaceDecksMap((prevMap) => {
-      const current = prevMap[contextKey] || emptyModeDeckStore();
-      const store = current[usageMode];
-      const currentDeck = idsToCards(store.slots[store.active], cards);
-      const nextDeck = update(currentDeck).slice(0, 6);
-      const nextStore: DeckStore = {
-        active: store.active,
-        slots: store.slots.map((slot, index) =>
-          index === store.active ? nextDeck.map((card) => card.id) : slot
-        ),
-      };
-      return {
-        ...prevMap,
-        [contextKey]: { ...current, [usageMode]: nextStore },
-      };
-    });
+    updateDeckIds(usageMode, (currentIds) =>
+      update(idsToCards(currentIds, cards))
+        .slice(0, 6)
+        .map((card) => card.id)
+    );
   };
-
 
   const handleSkillSearch = (skill: string) => {
     setSearchKeyword(skill);
@@ -305,27 +126,11 @@ export default function Home() {
     setMobileTab("search");
   };
 
-  const currentCustomSkills = useMemo(
-    () => customSkillsMap[contextKey] || [],
-    [contextKey, customSkillsMap]
-  );
-
   const addCustomSkill = () => {
     const value = customSkillDraft.trim();
     if (!value) return;
-    setCustomSkillsMap((prev) => {
-      const list = prev[contextKey] || [];
-      if (list.includes(value)) return prev;
-      return { ...prev, [contextKey]: [...list, value] };
-    });
+    saveCustomSkill(value);
     setCustomSkillDraft("");
-  };
-
-  const removeCustomSkill = (skill: string) => {
-    setCustomSkillsMap((prev) => {
-      const list = prev[contextKey] || [];
-      return { ...prev, [contextKey]: list.filter((s) => s !== skill) };
-    });
   };
 
   const courseGreenSkills = useMemo(
@@ -592,211 +397,15 @@ export default function Home() {
     </button>
   );
 
-  const renderRaceHeader = (compact = false) => {
-    if (compact) {
-      return (
-        <header className="flex-shrink-0 border-b border-border bg-card px-3 py-2">
-          <div className="flex items-center justify-between gap-2">
-            <h1 className="whitespace-nowrap text-sm font-semibold text-card-foreground">
-              目標条件
-            </h1>
-            <a
-              href={CONTACT_FORM_URL}
-              target="_blank"
-              rel="noreferrer"
-              className="material-button-secondary flex min-w-[56px] items-center justify-center whitespace-nowrap rounded-md px-2.5 py-1 text-[11px] font-semibold transition"
-            >
-              要望
-            </a>
-          </div>
-
-          <div className="mt-2 grid grid-cols-[minmax(0,1fr)_auto] gap-2">
-            <div className="relative min-w-0">
-              <select
-                value={selectedRace}
-                onChange={(event) => setSelectedRace(event.target.value)}
-                className="h-9 w-full min-w-0 appearance-none truncate whitespace-nowrap rounded-md border border-input bg-card px-3 pr-8 text-sm font-medium outline-none focus:ring-2 focus:ring-ring"
-              >
-                {raceOptions.length === 0 ? (
-                  <option value="">レースデータなし</option>
-                ) : (
-                  raceOptions.map((race) => (
-                    <option key={race} value={race}>
-                      {race}
-                    </option>
-                  ))
-                )}
-              </select>
-              <span className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-xs text-muted-foreground">
-                v
-              </span>
-            </div>
-
-            <div className="flex shrink-0 rounded-md border border-border bg-secondary p-0.5">
-              {USAGE_MODE_OPTIONS.map((option) => (
-                <button
-                  key={option.value}
-                  type="button"
-                  onClick={() => setUsageMode(option.value)}
-                  className={cn(
-                    "min-w-[48px] whitespace-nowrap rounded px-2 py-1 text-xs font-semibold transition",
-                    usageMode === option.value
-                      ? "material-tab-active text-card-foreground"
-                      : "text-muted-foreground hover:text-foreground"
-                  )}
-                >
-                  {option.shortLabel}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="mt-2">
-            {selectedRace ? (
-              <div className="grid w-full grid-cols-4 rounded-md border border-border bg-secondary p-0.5">
-                {STRATEGY_ORDER.map((option) => {
-                  const isAvailable = availableStrategies.has(option);
-                  const isActive = effectiveStrategy === option;
-                  return (
-                    <button
-                      key={option}
-                      type="button"
-                      onClick={() => {
-                        if (isAvailable) setStrategy(option);
-                      }}
-                      disabled={!isAvailable}
-                      title={isAvailable ? option : `${option}は準備中です`}
-                      className={cn(
-                        "min-h-8 rounded px-1.5 py-0.5 text-xs font-medium transition",
-                        isActive
-                          ? "material-tab-active text-card-foreground"
-                          : isAvailable
-                            ? "text-muted-foreground hover:text-foreground"
-                            : "cursor-not-allowed text-muted-foreground/45"
-                      )}
-                    >
-                      <span className="block leading-tight">{option}</span>
-                      {!isAvailable ? (
-                        <span className="block whitespace-nowrap text-[9px] font-normal leading-tight">
-                          準備中
-                        </span>
-                      ) : null}
-                    </button>
-                  );
-                })}
-              </div>
-            ) : (
-              <span className="block rounded-md bg-secondary px-3 py-1.5 text-xs font-medium text-muted-foreground">
-                脚質なし
-              </span>
-            )}
-          </div>
-        </header>
-      );
-    }
-
-    return (
-      <header className="flex-shrink-0 border-b border-border bg-card px-6 py-2.5">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex min-w-0 flex-wrap items-center gap-3">
-            <h1 className="flex items-center gap-2 whitespace-nowrap text-base font-semibold text-card-foreground">
-              目標条件
-            </h1>
-
-            <div className="flex min-w-0 flex-wrap items-center gap-3">
-              <div className="relative min-w-0">
-                <select
-                  value={selectedRace}
-                  onChange={(event) => setSelectedRace(event.target.value)}
-                  className="w-full min-w-0 appearance-none truncate whitespace-nowrap rounded-md border border-input bg-card px-3 py-1.5 pr-8 text-sm font-medium outline-none focus:ring-2 focus:ring-ring md:w-[220px] lg:w-[260px]"
-                >
-                  {raceOptions.length === 0 ? (
-                    <option value="">レースデータなし</option>
-                  ) : (
-                    raceOptions.map((race) => (
-                      <option key={race} value={race}>
-                        {race}
-                      </option>
-                    ))
-                  )}
-                </select>
-                <span className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-xs text-muted-foreground">
-                  v
-                </span>
-              </div>
-
-              {selectedRace ? (
-                <div className="grid w-[280px] shrink-0 grid-cols-4 rounded-md border border-border bg-secondary p-0.5">
-                  {STRATEGY_ORDER.map((option) => {
-                    const isAvailable = availableStrategies.has(option);
-                    const isActive = effectiveStrategy === option;
-                    return (
-                      <button
-                        key={option}
-                        type="button"
-                        onClick={() => {
-                          if (isAvailable) setStrategy(option);
-                        }}
-                        disabled={!isAvailable}
-                        title={isAvailable ? option : `${option}は準備中です`}
-                        className={cn(
-                          "min-h-9 rounded px-2 py-1 text-xs font-medium transition",
-                          isActive
-                            ? "material-tab-active text-card-foreground"
-                            : isAvailable
-                              ? "text-muted-foreground hover:text-foreground"
-                              : "cursor-not-allowed text-muted-foreground/45"
-                        )}
-                      >
-                        <span className="block leading-tight">{option}</span>
-                        {!isAvailable ? (
-                          <span className="block whitespace-nowrap text-[10px] font-normal leading-tight">
-                            準備中
-                          </span>
-                        ) : null}
-                      </button>
-                    );
-                  })}
-                </div>
-              ) : (
-                <span className="rounded-lg bg-secondary px-3 py-1.5 text-xs font-medium text-muted-foreground">
-                  脚質なし
-                </span>
-              )}
-            </div>
-
-            <div className="flex shrink-0 rounded-md border border-border bg-secondary p-0.5">
-              {USAGE_MODE_OPTIONS.map((option) => (
-                <button
-                  key={option.value}
-                  type="button"
-                  onClick={() => setUsageMode(option.value)}
-                  className={cn(
-                    "min-w-[72px] whitespace-nowrap rounded px-3 py-1 text-xs font-semibold transition",
-                    usageMode === option.value
-                      ? "material-tab-active text-card-foreground"
-                      : "text-muted-foreground hover:text-foreground"
-                  )}
-                >
-                  {option.label}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
-            <a
-              href={CONTACT_FORM_URL}
-              target="_blank"
-              rel="noreferrer"
-              className="material-button-secondary flex min-w-[96px] items-center justify-center gap-1.5 whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-semibold transition"
-            >
-              不具合・要望
-            </a>
-          </div>
-        </div>
-      </header>
-    );
+  const raceHeaderProps = {
+    raceOptions,
+    selectedRace,
+    onRaceChange: setSelectedRace,
+    availableStrategies,
+    effectiveStrategy,
+    onStrategyChange: setStrategy,
+    usageMode,
+    onUsageModeChange: setUsageMode,
   };
 
   const renderSkillPanel = () => (
@@ -1000,7 +609,7 @@ export default function Home() {
         <CardSearchPanel {...cardSearchPanelProps} />
 
         <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-          {renderRaceHeader()}
+          <RaceHeader {...raceHeaderProps} />
 
           <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-3 pt-2.5">
             <div className="mx-auto flex h-full min-h-[540px] max-w-5xl flex-col gap-2.5">
@@ -1017,7 +626,7 @@ export default function Home() {
 
   return (
     <div className="flex h-[100dvh] flex-col overflow-hidden bg-background font-sans text-foreground">
-      {renderRaceHeader(true)}
+      <RaceHeader {...raceHeaderProps} compact />
 
       <main className="min-h-0 flex-1 overflow-hidden px-3 pb-3 pt-2">
         {mobileTab === "search" ? (
