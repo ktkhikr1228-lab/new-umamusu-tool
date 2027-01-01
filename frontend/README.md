@@ -5,9 +5,9 @@
 ## 現在の役割
 
 - 静的エクスポート(`output: "export"`)で公開するメインアプリ
-- サポカ検索、レース条件選択、スキル表示、編成表示(3スロット)を担当
+- サポカ検索、レース条件選択、スキル表示、編成表示(6枚)を担当
 - データはビルド時に `src/data/*.json` から焼き込み。サーバ処理なし
-- 編成は3スロットをlocalStorageに自動保存(サーバ・DB不要)
+- 編成はコース×脚質×モードごとに1枠をlocalStorageに自動保存(サーバ・DB不要)
 - Prisma(schema/scripts)はスキルデータ編集用。本番サイトからは使わない
 
 ## 起動
@@ -63,6 +63,9 @@ Cloudflare Pagesの場合: ビルドコマンド `npm run build`、出力ディ�
 | 全体スタイル | `app/globals.css` |
 | サポカ検索 | `src/components/card-search-panel.tsx` |
 | 編成スロット | `src/components/deck-slot.tsx` |
+| 目標条件ヘッダー(PC/スマホ共通) | `src/components/race-header.tsx` |
+| 編成・追加スキルの自動保存 | `src/hooks/use-deck-storage.ts` |
+| 保存形式と旧データの移行 | `src/lib/deck-storage.ts` |
 | スキル一覧 | `src/components/skill-list.tsx` |
 | 型定義 | `src/lib/types.ts` |
 | 共通ロジック | `src/lib/utils.ts` |

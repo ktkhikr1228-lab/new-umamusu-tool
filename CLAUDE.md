@@ -5,7 +5,7 @@
 ## 全体像
 
 - 公開サイト: https://new-umamusu-tool.vercel.app/ (完全静的、output: export。Cloudflare Pages移行準備中)
-- 編成保存はlocalStorage(3スロット)。本番にサーバ処理・DBなし
+- 編成保存はlocalStorage(コース×脚質×モードごとに1枠)。本番にサーバ処理・DBなし
 - 公開データ: `frontend/src/data/race_data.json` など静的JSON。これが本番の正
 - 編集用DB: ラズパイ(uma-pi)のPostgreSQLにRaceSkillテーブル。Prisma Studioで確認・修正し、`npm run skills:export` でJSONへ書き出す
 - ラズパイ側の自動化: `/home/katao/uma-tool-automation`(公式ニュース監視、Gemini抽出、Discord通知、アップロードGUI http://uma-pi:8080)
