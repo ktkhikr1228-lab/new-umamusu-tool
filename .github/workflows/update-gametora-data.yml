@@ -16,7 +16,6 @@ concurrency:
 
 permissions:
   contents: write
-  pull-requests: write
 
 jobs:
   update:
@@ -58,8 +57,16 @@ jobs:
 
       - name: Validate generated JSON
         run: |
-          python -m json.tool frontend/src/data/cards.json > /dev/null
-          python -m json.tool frontend/src/data/factor_skill_aliases.json > /dev/null
+          python - << 'PY'
+          import json
+          with open("frontend/src/data/cards.json", encoding="utf-8") as f:
+              cards = json.load(f)
+          assert isinstance(cards, list) and len(cards) >= 500, f"Unexpected cards count: {len(cards)}"
+          with open("frontend/src/data/factor_skill_aliases.json", encoding="utf-8") as f:
+              aliases = json.load(f)
+          assert isinstance(aliases, dict), "Unexpected factor_skill_aliases format"
+          print(f"Validated cards.json ({len(cards)} cards) and factor_skill_aliases.json ({len(aliases)} aliases)")
+          PY
 
       - name: Check whether data changed
         id: changes
@@ -99,20 +106,17 @@ jobs:
         working-directory: frontend
         run: npm run build
 
-      - name: Create or update pull request
+      - name: Commit and push updated data to main
         if: steps.changes.outputs.changed == 'true'
-        uses: peter-evans/create-pull-request@v7
-        with:
-          token: ${{ github.token }}
-          commit-message: "Update GameTora support card data"
-          title: "Update GameTora data and missing-skill research"
-          body: |
-            Updated support-card data and factor-skill aliases from GameTora.
-            Missing-skill cards are researched individually. See backend/data/missing_skill_research.json and the workflow summary for candidate skills and source URLs.
-            Research candidates are unapproved and are not applied to cards.json.
-          branch: data/gametora-update
-          base: main
-          add-paths: |
-            frontend/src/data/cards.json
-            frontend/src/data/factor_skill_aliases.json
-            backend/data/missing_skill_research.json
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add frontend/src/data/cards.json frontend/src/data/factor_skill_aliases.json backend/data/missing_skill_research.json
+          if git diff --cached --quiet; then
+            echo "No staged changes to commit."
+            exit 0
+          fi
+          git commit -m "data: update GameTora support card data"
+          git pull --rebase origin main
+          git push origin HEAD:main
